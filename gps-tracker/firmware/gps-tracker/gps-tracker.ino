@@ -21,7 +21,7 @@ HTTPClient http;
 String sessionId;
 
 // Konfiguration
-const unsigned long SEND_INTERVAL = 5000;
+const unsigned long SEND_INTERVAL = 2000;
 const unsigned long WIFI_TIMEOUT = 10000;
 const unsigned long WIFI_RETRY_INTERVAL = 10000;
 const int MAX_MOBILE_ATTEMPTS = 3;
@@ -49,7 +49,9 @@ struct GPSPosition {
   float longitude;
   float speed;
   float altitude;
-  uint32_t timestamp;
+  float hdop;
+  float course;
+  uint64_t recordedAt;
   uint8_t satellites;
 };
 const size_t BUFFER_SIZE = 200;
@@ -59,7 +61,7 @@ GPSPosition positionBuffer[BUFFER_SIZE];
 size_t bufferHead = 0;
 size_t bufferTail = 0;
 size_t bufferCount = 0;
-const size_t BATCH_SIZE = 25;
+const size_t BATCH_SIZE = 15;
 
 unsigned long droppedPositions = 0;
 
@@ -88,8 +90,7 @@ String generateSessionId() {
     (unsigned long)ESP.random(),
     (unsigned long)ESP.random(),
     (unsigned long)ESP.random(),
-    (unsigned long)ESP.random()
-  );
+    (unsigned long)ESP.random());
 
   return String(id);
 }
@@ -108,18 +109,30 @@ void printBufferStatus() {
     (unsigned int)bufferCount,
     (unsigned int)BUFFER_SIZE,
     droppedPositions,
-    ESP.getFreeHeap()
-  );
+    ESP.getFreeHeap());
+}
+
+uint64_t getGpsTimestamp() {
+  struct tm timeInfo = {};
+
+  timeInfo.tm_year = gps.date.year() - 1900;
+  timeInfo.tm_mon = gps.date.month() - 1;
+  timeInfo.tm_mday = gps.date.day();
+  timeInfo.tm_hour = gps.time.hour();
+  timeInfo.tm_min = gps.time.minute();
+  timeInfo.tm_sec = gps.time.second();
+
+  time_t seconds = mktime(&timeInfo);
+
+  return static_cast<uint64_t>(seconds) * 1000
+         + gps.time.centisecond() * 10;
 }
 
 void collectPosition() {
   static uint32_t lastGpsTime = 0;
   static bool hasLastGpsTime = false;
 
-  if (!gps.location.isValid() ||
-      gps.location.age() > 1000 ||
-      !gps.time.isValid() ||
-      gps.time.age() > 1000) {
+  if (!gps.location.isValid() || gps.location.age() > 1000 || !gps.time.isValid() || gps.time.age() > 1000 || !gps.date.isValid() || gps.date.year() < 2020) {
     return;
   }
 
@@ -138,18 +151,26 @@ void collectPosition() {
   position.longitude = gps.location.lng();
 
   position.speed = gps.speed.isValid()
-    ? gps.speed.kmph()
-    : NAN;
+                     ? gps.speed.kmph()
+                     : NAN;
 
   position.altitude = gps.altitude.isValid()
-    ? gps.altitude.meters()
-    : NAN;
+                        ? gps.altitude.meters()
+                        : NAN;
+
+  position.hdop = gps.hdop.isValid()
+                    ? gps.hdop.hdop()
+                    : NAN;
+
+  position.course = gps.course.isValid()
+                      ? gps.course.deg()
+                      : NAN;
 
   position.satellites = gps.satellites.isValid()
-    ? gps.satellites.value()
-    : 255;
+                          ? gps.satellites.value()
+                          : 255;
 
-  position.timestamp = gpsTime;
+  position.recordedAt = getGpsTimestamp();
 
   addPosition(position);
 }
@@ -170,8 +191,7 @@ void readGPS() {
 // Starta ett WiFi-forsok utan blockerande vantan
 void startWiFiConnection(
   const char* ssid,
-  const char* password
-) {
+  const char* password) {
   Serial.print("Ansluter till: ");
   Serial.println(ssid);
 
@@ -202,8 +222,7 @@ void handleWiFi() {
 
     case ConnectionState::DISCONNECTED:
 
-      if (wifiRetryPending &&
-          now - lastWifiFailure < WIFI_RETRY_INTERVAL) {
+      if (wifiRetryPending && now - lastWifiFailure < WIFI_RETRY_INTERVAL) {
         break;
       }
 
@@ -213,21 +232,18 @@ void handleWiFi() {
       Serial.printf(
         "Mobilforsok %d av %d\n",
         mobileAttempts,
-        MAX_MOBILE_ATTEMPTS
-      );
+        MAX_MOBILE_ATTEMPTS);
 
       startWiFiConnection(
         MOBILE_WIFI_SSID,
-        MOBILE_WIFI_PASSWORD
-      );
+        MOBILE_WIFI_PASSWORD);
 
       wifiState = ConnectionState::CONNECTING_MOBILE;
       break;
 
     case ConnectionState::CONNECTING_MOBILE:
 
-      if (WiFi.status() == WL_CONNECTED &&
-          WiFi.SSID() == MOBILE_WIFI_SSID) {
+      if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == MOBILE_WIFI_SSID) {
 
         wifiState = ConnectionState::CONNECTED;
 
@@ -242,13 +258,11 @@ void handleWiFi() {
           Serial.printf(
             "Mobilforsok %d av %d\n",
             mobileAttempts,
-            MAX_MOBILE_ATTEMPTS
-          );
+            MAX_MOBILE_ATTEMPTS);
 
           startWiFiConnection(
             MOBILE_WIFI_SSID,
-            MOBILE_WIFI_PASSWORD
-          );
+            MOBILE_WIFI_PASSWORD);
 
         } else {
 
@@ -256,8 +270,7 @@ void handleWiFi() {
 
           startWiFiConnection(
             WIFI_SSID,
-            WIFI_PASSWORD
-          );
+            WIFI_PASSWORD);
 
           wifiState = ConnectionState::CONNECTING_HOME;
         }
@@ -267,8 +280,7 @@ void handleWiFi() {
 
     case ConnectionState::CONNECTING_HOME:
 
-      if (WiFi.status() == WL_CONNECTED &&
-          WiFi.SSID() == WIFI_SSID) {
+      if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == WIFI_SSID) {
 
         wifiState = ConnectionState::CONNECTED;
 
@@ -300,13 +312,13 @@ void handleWiFi() {
       }
 
       break;
-      }
+  }
 }
 
 // Skapa JSON-batch fran ringbuffer
 String createBatchJson(size_t count) {
   String json;
-  json.reserve(128 + count * 128);
+  json.reserve(128 + count * 160);
 
   json = "{\"sessionId\":\"";
   json += sessionId;
@@ -327,6 +339,9 @@ String createBatchJson(size_t count) {
     json += ",\"longitude\":";
     json += String(position.longitude, 6);
 
+    json += ",\"recordedAt\":";
+    json += String(position.recordedAt);
+
     if (!isnan(position.speed)) {
       json += ",\"speed\":";
       json += String(position.speed, 2);
@@ -340,6 +355,15 @@ String createBatchJson(size_t count) {
     if (position.satellites != 255) {
       json += ",\"satellites\":";
       json += String(position.satellites);
+    }
+    if (isfinite(position.hdop) && position.hdop > 0) {
+      json += ",\"hdop\":";
+      json += String(position.hdop, 2);
+    }
+
+    if (isfinite(position.course) && position.course >= 0 && position.course < 360) {
+      json += ",\"course\":";
+      json += String(position.course, 2);
     }
 
     json += "}";
@@ -366,16 +390,14 @@ void sendBufferedPositions() {
   }
 
   size_t count = bufferCount < BATCH_SIZE
-    ? bufferCount
-    : BATCH_SIZE;
+                   ? bufferCount
+                   : BATCH_SIZE;
 
   String json = createBatchJson(count);
-
   Serial.printf(
     "Sending %u positions (%u bytes)\n",
     (unsigned int)count,
-    (unsigned int)json.length()
-  );
+    (unsigned int)json.length());
 
   if (!http.begin(client, API_URL)) {
     Serial.println("Kunde inte starta HTTP");
@@ -387,12 +409,16 @@ void sendBufferedPositions() {
 
   unsigned long requestStart = millis();
 
+  Serial.printf(
+    "Before POST | Heap: %u | Max block: %u | Fragmentation: %u%%\n",
+    ESP.getFreeHeap(),
+    ESP.getMaxFreeBlockSize(),
+    ESP.getHeapFragmentation());
   int status = http.POST(json);
 
   Serial.printf(
     "HTTP duration: %lu ms\n",
-    millis() - requestStart
-  );
+    millis() - requestStart);
 
   Serial.printf("HTTP-status: %d\n", status);
 
@@ -404,8 +430,7 @@ void sendBufferedPositions() {
     Serial.printf(
       "Confirmed: %u | Remaining: %u\n",
       (unsigned int)count,
-      (unsigned int)bufferCount
-    );
+      (unsigned int)bufferCount);
 
   } else if (status > 0) {
     Serial.println(http.getString());
@@ -414,18 +439,16 @@ void sendBufferedPositions() {
   } else {
     Serial.println(http.errorToString(status));
 
-    char sslError[256] = {0};
+    char sslError[256] = { 0 };
 
     int sslCode = client.getLastSSLError(
       sslError,
-      sizeof(sslError)
-    );
+      sizeof(sslError));
 
     Serial.printf(
       "SSL error: %d - %s\n",
       sslCode,
-      sslError
-    );
+      sslError);
 
     client.stop();
 
@@ -436,13 +459,11 @@ void sendBufferedPositions() {
 
   Serial.printf(
     "HTTPS connected: %d\n",
-    client.connected()
-  );
+    client.connected());
 
   Serial.printf(
     "Free heap: %u bytes\n",
-    ESP.getFreeHeap()
-  );
+    ESP.getFreeHeap());
 }
 
 unsigned long getSendInterval() {
@@ -531,18 +552,15 @@ void setup() {
   configTime(
     0, 0,
     "pool.ntp.org",
-    "time.cloudflare.com"
-  );
+    "time.cloudflare.com");
 
   Serial.printf(
-  "Position size: %u bytes\n",
-  (unsigned int)sizeof(GPSPosition)
-);
+    "Position size: %u bytes\n",
+    (unsigned int)sizeof(GPSPosition));
 
-Serial.printf(
-  "Buffer size: %u bytes\n",
-  (unsigned int)sizeof(positionBuffer)
-);
+  Serial.printf(
+    "Buffer size: %u bytes\n",
+    (unsigned int)sizeof(positionBuffer));
 }
 
 // Huvudloop
@@ -553,10 +571,10 @@ void loop() {
 
   unsigned long now = millis();
 
-if (now - lastSend < getSendInterval()) {
-  yield();
-  return;
-}
+  if (now - lastSend < getSendInterval()) {
+    yield();
+    return;
+  }
 
   lastSend = now;
 
@@ -566,8 +584,7 @@ if (now - lastSend < getSendInterval()) {
     return;
   }
 
-  if (wifiState != ConnectionState::CONNECTED ||
-      WiFi.status() != WL_CONNECTED) {
+  if (wifiState != ConnectionState::CONNECTED || WiFi.status() != WL_CONNECTED) {
     Serial.println("WiFi saknas - buffrar positioner");
     yield();
     return;

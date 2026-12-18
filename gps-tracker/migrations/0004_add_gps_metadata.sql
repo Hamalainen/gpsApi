@@ -1,0 +1,3 @@
+ALTER TABLE positions ADD COLUMN recorded_at INTEGER;
+ALTER TABLE positions ADD COLUMN hdop REAL;
+ALTER TABLE positions ADD COLUMN course REAL;

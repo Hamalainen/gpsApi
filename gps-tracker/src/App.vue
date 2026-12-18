@@ -1,77 +1,137 @@
-
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import TripMap from './components/TripMap.vue'
-
-interface Trip {
-  id: number
-  started_at: string
-  ended_at: string
-  position_count: number
-}
-
-interface Position {
-  id: number
-  latitude: number
-  longitude: number
-  speed: number | null
-  altitude: number | null
-  satellites: number | null
-  created_at: string
-}
+import TelemetryChart from './components/TelemetryChart.vue'
+import AccelerationCompare from './components/AccelerationCompare.vue'
+import type { Trip, Position } from './types/gps'
+import { calculateTelemetry } from './utils/telemetry'
+import type { Lap } from './utils/laps'
+import { formatLapTime } from './utils/laps'
 
 const trips = ref<Trip[]>([])
 const positions = ref<Position[]>([])
 const selectedTrip = ref<number | null>(null)
+const selectedPosition = ref<Position | null>(null)
+const selectedLap = ref<Lap | null>(null)
 const loading = ref(false)
 const error = ref('')
+const view = ref<'trip' | 'compare'>('trip')
 
-async function loadTrips() {
-  try {
-    error.value = ''
+const telemetry = computed(() => calculateTelemetry(positions.value))
+const visibleTelemetry = computed(() => {
+  const lap = selectedLap.value
+  if (!lap) return telemetry.value
+  return telemetry.value.filter(p => p.recorded_at !== null &&
+    p.recorded_at >= lap.start.time && p.recorded_at <= lap.finish.time)
+})
 
-    const response = await fetch('/api/trips')
+function selectLap(lap: Lap | null) {
+  selectedLap.value = lap
+  selectedPosition.value = null
+}
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`)
+function setView(next: 'trip' | 'compare') {
+  if (view.value !== next) selectLap(null)
+  view.value = next
+}
+
+const maxSpeed = computed(() =>
+  positions.value.reduce(
+    (max, p) => Math.max(max, p.speed ?? 0),
+    0,
+  ),
+)
+
+const telemetryStats = computed(() => {
+  let maxAcceleration: number | null = null
+  let maxBraking: number | null = null
+  let maxLateral: number | null = null
+
+  for (const p of telemetry.value) {
+    if (p.acceleration !== null) {
+      maxAcceleration = Math.max(maxAcceleration ?? 0, p.acceleration)
+      maxBraking = Math.max(maxBraking ?? 0, -p.acceleration)
     }
 
-    trips.value = await response.json()
-
-    if (trips.value.length && selectedTrip.value === null) {
-      await selectTrip(trips.value[0]!.id!)
+    if (p.lateralAcceleration !== null) {
+      maxLateral = Math.max(maxLateral ?? 0, Math.abs(p.lateralAcceleration))
     }
-  } catch (err) {
-    error.value = `Kunde inte hämta körningar: ${String(err)}`
   }
+
+  return { maxAcceleration, maxBraking, maxLateral }
+})
+
+async function fetchPositions(id: number) {
+  selectedTrip.value = id
+  selectLap(null)
+  positions.value = []
+
+  const response = await fetch('/api/trips/' + id + '/positions')
+
+  if (!response.ok) {
+    throw new Error('HTTP ' + response.status)
+  }
+
+  positions.value = await response.json() as Position[]
 }
 
 async function selectTrip(id: number) {
-  selectedTrip.value = id
+  if (loading.value) return
+
   loading.value = true
-  positions.value = []
+  error.value = ''
 
   try {
-    error.value = ''
-
-    const response = await fetch(
-      `/api/trips/${id}/positions`,
-    )
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`)
-    }
-
-    positions.value = await response.json()
+    await fetchPositions(id)
   } catch (err) {
-    error.value = `Kunde inte hämta positioner: ${String(err)}`
+    error.value = 'Kunde inte hämta positioner: ' + String(err)
   } finally {
     loading.value = false
   }
 }
 
+async function refresh() {
+  if (loading.value) return
+
+  loading.value = true
+  error.value = ''
+
+  try {
+    const response = await fetch('/api/trips')
+
+    if (!response.ok) {
+      throw new Error('HTTP ' + response.status)
+    }
+
+    trips.value = await response.json() as Trip[]
+
+    const current = trips.value.find(t => t.id === selectedTrip.value)
+    const trip = current ?? trips.value[0]
+
+    if (trip) {
+      await fetchPositions(trip.id)
+    } else {
+      selectedTrip.value = null
+      selectLap(null)
+      positions.value = []
+    }
+  } catch (err) {
+    error.value = 'Kunde inte hämta körningar eller positioner: ' + String(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+function handleTripChange(event: Event) {
+  const target = event.target as HTMLSelectElement
+  const id = Number(target.value)
+
+  if (Number.isInteger(id) && id > 0) {
+    void selectTrip(id)
+  }
+}
+
 function formatDate(date: string) {
-  // SQLite CURRENT_TIMESTAMP saknar tidszonsangivelse.
   const normalized = date.includes('T')
     ? date
     : date.replace(' ', 'T') + 'Z'
@@ -79,91 +139,189 @@ function formatDate(date: string) {
   return new Date(normalized).toLocaleString('sv-SE')
 }
 
-onMounted(loadTrips)
+function formatG(value: number | null) {
+  return value === null ? '–' : value.toFixed(2) + ' G'
+}
+
+onMounted(refresh)
 </script>
 
 <template>
-  <div class="app">
-    <header>
+  <div class="gps-app">
+    <header class="gps-header">
       <div>
         <h1>GPS Tracker</h1>
         <p>Mina körningar</p>
       </div>
-
-      <button @click="loadTrips">Uppdatera</button>
+      <button class="refresh-button" :disabled="loading" @click="refresh">
+        {{ loading ? 'Laddar…' : 'Uppdatera' }}
+      </button>
     </header>
 
-    <main>
-      <aside>
+    <main class="gps-layout">
+      <aside class="trip-sidebar">
         <h2>Körningar</h2>
 
         <p v-if="!trips.length">
-          Inga körningar hittades.
+          {{ loading ? 'Laddar körningar…' : 'Inga körningar hittades.' }}
         </p>
 
         <button
           v-for="trip in trips"
           :key="trip.id"
-          class="trip"
+          class="trip-button"
           :class="{ active: selectedTrip === trip.id }"
+          :aria-pressed="selectedTrip === trip.id"
+          :disabled="loading"
           @click="selectTrip(trip.id)"
         >
           <strong>Körning #{{ trip.id }}</strong>
-
           <span>{{ formatDate(trip.started_at) }}</span>
-
-          <small>
-            {{ trip.position_count }} positioner
-          </small>
+          <small>{{ trip.position_count }} positioner</small>
         </button>
       </aside>
 
-      <section class="content">
+      <section class="gps-content" aria-label="Körningsdata">
+        <div class="mobile-trip-picker">
+          <label for="trip-select">Körning</label>
+          <select
+            id="trip-select"
+            :value="selectedTrip ?? ''"
+            :disabled="loading || !trips.length"
+            @change="handleTripChange"
+          >
+            <option value="" disabled>Välj körning</option>
+            <option v-for="trip in trips" :key="trip.id" :value="trip.id">
+              #{{ trip.id }} · {{ formatDate(trip.started_at) }} · {{ trip.position_count }} pos.
+            </option>
+          </select>
+        </div>
+
+        <nav class="view-tabs" aria-label="Visningsläge">
+          <button :class="{ active: view === 'trip' }" :aria-pressed="view === 'trip'" @click="setView('trip')">Körning</button>
+          <button :class="{ active: view === 'compare' }" :aria-pressed="view === 'compare'" @click="setView('compare')">Jämför acceleration</button>
+        </nav>
+
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+
+        <template v-if="view === 'trip'">
         <div class="stats">
-          <div>
+          <div class="stat">
             <span>GPS-positioner</span>
             <strong>{{ positions.length }}</strong>
           </div>
-
-          <div>
+          <div class="stat">
             <span>Maxhastighet</span>
-            <strong>
-              {{
-                positions.length
-                  ? Math.max(...positions.map(p => p.speed ?? 0)).toFixed(1)
-                  : '0'
-              }}
-              km/h
-            </strong>
+            <strong>{{ maxSpeed.toFixed(1) }} <small>km/h</small></strong>
           </div>
-
-          <div>
+          <div class="stat">
             <span>Satelliter (senaste)</span>
-            <strong>
-              {{ positions.at(-1)?.satellites ?? '-' }}
-            </strong>
+            <strong>{{ positions.at(-1)?.satellites ?? '–' }}</strong>
+          </div>
+          <div class="stat">
+            <span>Maxacceleration</span>
+            <strong class="acceleration">{{ formatG(telemetryStats.maxAcceleration) }}</strong>
+          </div>
+          <div class="stat">
+            <span>Maxbromskraft</span>
+            <strong class="braking">{{ formatG(telemetryStats.maxBraking) }}</strong>
+          </div>
+          <div class="stat">
+            <span>Maximal sidokraft</span>
+            <strong class="lateral">{{ formatG(telemetryStats.maxLateral) }}</strong>
           </div>
         </div>
 
-        <p v-if="error" class="error">{{ error }}</p>
-        <p v-if="loading">Laddar GPS-positioner...</p>
+        <p v-if="loading" role="status">Laddar GPS-positioner…</p>
 
-        <TripMap :positions="positions" />
+        <div class="map-chart-container">
+          <TripMap
+            :trip-id="selectedTrip"
+            :positions="positions"
+            :selected-position="selectedPosition"
+            @lap-selected="selectLap"
+          />
+          <div class="telemetry-column">
+            <p v-if="selectedLap" class="lap-indicator">
+              Varv {{ selectedLap.number }} · {{ formatLapTime(selectedLap.duration) }}
+              <span v-if="selectedLap.uncertain"> · GPS-lucka</span>
+            </p>
+            <TelemetryChart
+              :positions="visibleTelemetry"
+              @position-selected="selectedPosition = $event"
+            />
+          </div>
+        </div>
+        </template>
+
+        <AccelerationCompare
+          v-show="view === 'compare'"
+          :trips="trips"
+          :active-trip-id="selectedTrip"
+        />
       </section>
     </main>
   </div>
 </template>
 
 <style>
-* {
-  box-sizing: border-box;
+/* Motverkar även kvarvarande layoutregler från Vites Vue-mall. */
+html {
+  width: 100%;
+  min-width: 0;
+  min-height: 100%;
+}
+
+body,
+#app {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 0;
+}
+
+#app {
+  grid-template-columns: none;
 }
 
 body {
-  margin: 0;
-  font-family: Inter, Arial, sans-serif;
   background: #0f172a;
   color: #f8fafc;
+  font-family: Inter, Arial, sans-serif;
+  line-height: 1.5;
+}
+</style>
+
+<style scoped>
+.gps-app {
+  width: 100%;
+  min-width: 0;
+  min-height: 100dvh;
+  --panel-height: 600px;
+}
+
+.gps-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 20px 24px;
+  border-bottom: 1px solid #334155;
+}
+
+.gps-header h1 {
+  margin: 0 0 4px;
+  font-size: 26px;
+  line-height: 1.2;
+}
+
+.gps-header p {
+  margin: 0;
+  color: #94a3b8;
 }
 
 button {
@@ -171,115 +329,264 @@ button {
   font: inherit;
 }
 
-.app {
-  min-height: 100vh;
+button:disabled, select:disabled {
+  cursor: not-allowed;
+  opacity: .65;
 }
 
-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 24px;
-  border-bottom: 1px solid #334155;
-}
-
-h1, h2, p {
-  margin-top: 0;
-}
-
-header p {
-  color: #94a3b8;
-  margin-bottom: 0;
-}
-
-header button {
-  background: #2563eb;
-  color: white;
-  border: none;
-  border-radius: 8px;
+.refresh-button {
+  flex-shrink: 0;
   padding: 10px 18px;
+  background: #2563eb;
+  color: #fff;
+  border: 0;
+  border-radius: 8px;
 }
 
-main {
+.gps-layout {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-columns: 260px minmax(0, 1fr);
+  align-items: start;
   gap: 20px;
   padding: 20px;
+  width: 100%;
+  min-width: 0;
 }
 
-aside {
+.trip-sidebar {
+  min-width: 0;
+  padding: 16px;
   background: #1e293b;
   border-radius: 12px;
-  padding: 16px;
+  max-height: calc(100dvh - 130px);
+  overflow-y: auto;
 }
 
-.trip {
+.trip-sidebar h2 {
+  margin: 0 0 14px;
+  font-size: 20px;
+}
+
+.trip-button {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
-  padding: 16px;
+  padding: 13px;
   margin-bottom: 10px;
   text-align: left;
   background: #334155;
   border: 1px solid transparent;
   border-radius: 8px;
-  color: white;
+  color: #fff;
 }
 
-.trip:hover {
-  background: #475569;
-}
-
-.trip.active {
+.trip-button.active {
   border-color: #60a5fa;
+  background: #293d59;
 }
 
-.trip span,
-.trip small {
+.trip-button span, .trip-button small {
   color: #cbd5e1;
+  font-size: 12px;
 }
 
-.content {
+.gps-content {
+  width: 100%;
   min-width: 0;
+}
+
+.mobile-trip-picker {
+  display: none;
+}
+
+.view-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: #1e293b;
+  border-radius: 9px;
+  margin-bottom: 16px;
+}
+
+.view-tabs button {
+  flex: 1;
+  min-height: 42px;
+  border: 0;
+  border-radius: 6px;
+  color: #cbd5e1;
+  background: transparent;
+  padding: 8px 12px;
+}
+
+.view-tabs button.active {
+  background: #2563eb;
+  color: white;
 }
 
 .stats {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 16px;
-  margin-bottom: 20px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
 }
 
-.stats > div {
-  background: #1e293b;
-  padding: 20px;
-  border-radius: 12px;
+.stat {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 16px;
+  background: #1e293b;
+  border-radius: 12px;
 }
 
-.stats span {
+.stat span {
   color: #94a3b8;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.stat strong {
+  font-size: clamp(18px, 1.6vw, 26px);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+}
+
+.stat strong small {
+  font-size: .65em;
+}
+
+.acceleration { color: #4ade80; }
+.braking, .error { color: #f87171; }
+.lateral { color: #c084fc; }
+
+.map-chart-container {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  min-width: 0;
+  align-items: start;
+}
+
+.telemetry-column {
+  min-width: 0;
+}
+
+.lap-indicator {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #234136;
+  color: #86efac;
   font-size: 14px;
 }
 
-.stats strong {
-  font-size: 24px;
+.map-chart-container > * {
+  min-width: 0;
+  margin: 0;
 }
 
-.error {
-  color: #f87171;
+@media (max-width: 1350px) {
+  .stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
-@media (max-width: 800px) {
-  main {
-    grid-template-columns: 1fr;
+@media (max-width: 1150px) {
+  .gps-layout {
+    grid-template-columns: 210px minmax(0, 1fr);
+    gap: 14px;
+    padding: 14px;
+  }
+
+  .map-chart-container {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .gps-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .trip-sidebar {
+    display: none;
+  }
+
+  .mobile-trip-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+
+  .mobile-trip-picker label {
+    font-size: 14px;
+    color: #cbd5e1;
+  }
+
+  .mobile-trip-picker select {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    background: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #475569;
+    border-radius: 8px;
+    padding: 10px;
+    font: inherit;
+    font-size: 16px;
+  }
+
+  .gps-app {
+    --panel-height: 560px;
+  }
+}
+
+@media (max-width: 560px) {
+  .gps-header {
+    padding: 14px 12px;
+  }
+
+  .gps-header h1 {
+    font-size: 22px;
+  }
+
+  .gps-header p {
+    font-size: 13px;
+  }
+
+  .refresh-button {
+    padding: 9px 12px;
+    font-size: 14px;
+  }
+
+  .gps-layout {
+    padding: 10px;
   }
 
   .stats {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .stat {
+    padding: 12px;
+  }
+
+  .stat strong {
+    font-size: 21px;
+  }
+
+  .stat span {
+    font-size: 12px;
+  }
+
+  .map-chart-container {
+    gap: 12px;
   }
 }
 </style>
