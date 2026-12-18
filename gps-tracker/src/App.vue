@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import TripMap from './components/TripMap.vue'
 import TelemetryChart from './components/TelemetryChart.vue'
 import AccelerationCompare from './components/AccelerationCompare.vue'
-import type { Trip, Position } from './types/gps'
+import type { Position } from './types/gps'
+import { fetchTrips, fetchPositionPages } from './utils/positionApi'
+import type { LiveTrip } from './utils/positionApi'
 import { calculateTelemetry } from './utils/telemetry'
 import type { Lap } from './utils/laps'
 import { formatLapTime } from './utils/laps'
 
-const trips = ref<Trip[]>([])
+const trips = ref<LiveTrip[]>([])
 const positions = ref<Position[]>([])
 const selectedTrip = ref<number | null>(null)
 const selectedPosition = ref<Position | null>(null)
@@ -16,6 +18,9 @@ const selectedLap = ref<Lap | null>(null)
 const loading = ref(false)
 const error = ref('')
 const view = ref<'trip' | 'compare'>('trip')
+let request: AbortController | null = null
+let loadedTripId: number | null = null
+let loadedWatermark = 0
 
 const telemetry = computed(() => calculateTelemetry(positions.value))
 const visibleTelemetry = computed(() => {
@@ -26,8 +31,12 @@ const visibleTelemetry = computed(() => {
 })
 
 function selectLap(lap: Lap | null) {
+  const previous = selectedLap.value
   selectedLap.value = lap
-  selectedPosition.value = null
+  if (previous?.start.time !== lap?.start.time ||
+      previous?.finish.time !== lap?.finish.time) {
+    selectedPosition.value = null
+  }
 }
 
 function setView(next: 'trip' | 'compare') {
@@ -61,65 +70,89 @@ const telemetryStats = computed(() => {
   return { maxAcceleration, maxBraking, maxLateral }
 })
 
-async function fetchPositions(id: number) {
+function resetPositionState(id: number | null) {
   selectedTrip.value = id
   selectLap(null)
+  selectedPosition.value = null
   positions.value = []
+  loadedTripId = null
+  loadedWatermark = 0
+}
 
-  const response = await fetch('/api/trips/' + id + '/positions')
+async function loadPositions(trip: LiveTrip, signal: AbortSignal) {
+  if (selectedTrip.value !== trip.id) resetPositionState(trip.id)
 
-  if (!response.ok) {
-    throw new Error('HTTP ' + response.status)
+  // A lower watermark means the selected dataset changed unexpectedly.
+  const append = loadedTripId === trip.id && trip.last_position_id >= loadedWatermark
+  const after = append ? loadedWatermark : 0
+
+  if (append && after === trip.last_position_id) return
+
+  const incoming = await fetchPositionPages(trip.id, {
+    after,
+    until: trip.last_position_id,
+    signal,
+  })
+
+  if (signal.aborted || selectedTrip.value !== trip.id) return
+
+  const actualLastId = incoming.at(-1)?.id ?? after
+
+  if (actualLastId !== trip.last_position_id) {
+    throw new Error('Positionshämtningen blev ofullständig')
   }
 
-  positions.value = await response.json() as Position[]
+  if (!append) positions.value = incoming
+  else if (incoming.length) positions.value = [...positions.value, ...incoming]
+
+  loadedTripId = trip.id
+  loadedWatermark = actualLastId
+}
+
+async function withRequest(work: (signal: AbortSignal) => Promise<void>) {
+  request?.abort()
+  const controller = new AbortController()
+  request = controller
+  loading.value = true
+  error.value = ''
+
+  try {
+    await work(controller.signal)
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      error.value = 'Kunde inte uppdatera: ' + String(err)
+    }
+  } finally {
+    if (request === controller) {
+      request = null
+      loading.value = false
+    }
+  }
 }
 
 async function selectTrip(id: number) {
-  if (loading.value) return
+  const trip = trips.value.find(t => t.id === id)
+  if (!trip) return
 
-  loading.value = true
-  error.value = ''
-
-  try {
-    await fetchPositions(id)
-  } catch (err) {
-    error.value = 'Kunde inte hämta positioner: ' + String(err)
-  } finally {
-    loading.value = false
-  }
+  await withRequest(async signal => {
+    if (selectedTrip.value !== id) resetPositionState(id)
+    await loadPositions(trip, signal)
+  })
 }
 
 async function refresh() {
-  if (loading.value) return
+  await withRequest(async signal => {
+    const updated = await fetchTrips(signal)
+    if (signal.aborted) return
+    trips.value = updated
 
-  loading.value = true
-  error.value = ''
+    const current = updated.find(t => t.id === selectedTrip.value)
+    const trip = current ?? (selectedTrip.value === null ? updated[0] : undefined)
 
-  try {
-    const response = await fetch('/api/trips')
-
-    if (!response.ok) {
-      throw new Error('HTTP ' + response.status)
-    }
-
-    trips.value = await response.json() as Trip[]
-
-    const current = trips.value.find(t => t.id === selectedTrip.value)
-    const trip = current ?? trips.value[0]
-
-    if (trip) {
-      await fetchPositions(trip.id)
-    } else {
-      selectedTrip.value = null
-      selectLap(null)
-      positions.value = []
-    }
-  } catch (err) {
-    error.value = 'Kunde inte hämta körningar eller positioner: ' + String(err)
-  } finally {
-    loading.value = false
-  }
+    if (trip) await loadPositions(trip, signal)
+    else if (!updated.length) resetPositionState(null)
+    // Keep an older selected trip on screen even after it falls out of the newest 100.
+  })
 }
 
 function handleTripChange(event: Event) {
@@ -143,7 +176,13 @@ function formatG(value: number | null) {
   return value === null ? '–' : value.toFixed(2) + ' G'
 }
 
-onMounted(refresh)
+onMounted(() => {
+  void refresh()
+})
+
+onUnmounted(() => {
+  request?.abort()
+})
 </script>
 
 <template>
@@ -153,7 +192,7 @@ onMounted(refresh)
         <h1>GPS Tracker</h1>
         <p>Mina körningar</p>
       </div>
-      <button class="refresh-button" :disabled="loading" @click="refresh">
+      <button class="refresh-button" :disabled="loading" @click="refresh()">
         {{ loading ? 'Laddar…' : 'Uppdatera' }}
       </button>
     </header>
@@ -549,6 +588,7 @@ button:disabled, select:disabled {
 @media (max-width: 560px) {
   .gps-header {
     padding: 14px 12px;
+    flex-wrap: wrap;
   }
 
   .gps-header h1 {

@@ -56,6 +56,7 @@ let marker: L.CircleMarker | undefined
 let gateLayers: L.LayerGroup | undefined
 let lapRoute: L.Polyline | undefined
 let resizeObserver: ResizeObserver | undefined
+let fittedTripId: number | null = null
 
 function coordinates(p: GatePoint): L.LatLngTuple {
   return [p.latitude, p.longitude]
@@ -172,9 +173,13 @@ function updateRoute() {
     weight: 4,
   }).addTo(map)
 
-  const first = points[0]
-  if (points.length === 1 && first) map.setView(first, 17)
-  else map.fitBounds(route.getBounds(), { padding: [24, 24], maxZoom: 18 })
+  // Fit only when first opening a trip, not when new points arrive.
+  if (fittedTripId !== props.tripId) {
+    const first = points[0]
+    if (points.length === 1 && first) map.setView(first, 17)
+    else map.fitBounds(route.getBounds(), { padding: [24, 24], maxZoom: 18 })
+    fittedTripId = props.tripId
+  }
 
   updateLapRoute()
   updateGateLayers()
@@ -330,16 +335,20 @@ onMounted(() => {
   resizeObserver.observe(mapElement.value)
 })
 
-watch(() => props.tripId, loadTripGate)
-watch(() => props.positions, () => {
-  selectedLapNumber.value = null
-  updateRoute()
-}, { flush: 'post' })
+watch(() => props.tripId, () => {
+  fittedTripId = null
+  loadTripGate()
+}, { flush: 'pre' })
+watch(() => props.positions, updateRoute, { flush: 'post' })
 watch(() => props.selectedPosition, updateMarker, { flush: 'post' })
 watch([gate, draft, drawing, analysis], updateGateLayers, { flush: 'post' })
 watch([minLapSeconds, sameDirection], () => { selectedLapNumber.value = null })
-watch(selectedLap, lap => {
-  emit('lapSelected', lap)
+watch(selectedLap, (lap, previous) => {
+  if (lap?.start.time !== previous?.start.time ||
+      lap?.finish.time !== previous?.finish.time ||
+      lap?.uncertain !== previous?.uncertain) {
+    emit('lapSelected', lap)
+  }
   updateLapRoute()
 }, { flush: 'post' })
 

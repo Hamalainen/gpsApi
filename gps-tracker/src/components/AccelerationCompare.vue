@@ -7,13 +7,15 @@ import { LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent, DataZoomComponent } from 'echarts/components'
 import VChart from 'vue-echarts'
 import { calculateTelemetry } from '../utils/telemetry'
+import { fetchPositionPages } from '../utils/positionApi'
+import type { LiveTrip } from '../utils/positionApi'
 import { findAccelerationRuns } from '../utils/accelerationRuns'
-import type { Trip, Position, TelemetryPosition } from '../types/gps'
+import type { TelemetryPosition } from '../types/gps'
 
 use([CanvasRenderer, LineChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent])
 
 const props = defineProps<{
-  trips: Trip[]
+  trips: LiveTrip[]
   activeTripId: number | null
 }>()
 
@@ -79,10 +81,10 @@ async function addTrip() {
   loading.value = true
 
   try {
-    const response = await fetch('/api/trips/' + id + '/positions')
-    if (!response.ok) throw new Error('HTTP ' + response.status)
-
-    const received = await response.json() as Position[]
+    const selected = props.trips.find(t => t.id === id)
+    const received = await fetchPositionPages(id, {
+      ...(selected ? { until: selected.last_position_id } : {}),
+    })
     const sorted = [...received].sort((a, b) =>
       (a.recorded_at ?? 0) - (b.recorded_at ?? 0),
     )
